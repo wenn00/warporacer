@@ -57,6 +57,9 @@ DR_FRAC = 0.15
 PROGRESS_SCALE = 100.0
 PROGRESS_V_COEF = 10.0
 TERM_PENALTY = 10.0
+LEAD_BONUS = 5.0
+OPP_COLLISION_PENALTY = 10.0
+PAIR_OFFSET = 6
 
 NUM_LIDAR = 108
 LIDAR_FOV = np.radians(270.0)
@@ -64,7 +67,9 @@ LIDAR_RANGE = 20.0
 NUM_LOOKAHEAD = 10
 OBS_FRENET_OFF = 3 + NUM_LIDAR
 OBS_LOOK_OFF = OBS_FRENET_OFF + 2
-OBS_DIM = OBS_LOOK_OFF + 2 * NUM_LOOKAHEAD
+OBS_OPP_OFF = OBS_LOOK_OFF + 2 * NUM_LOOKAHEAD
+NUM_OPP_OBS = 5
+OBS_DIM = OBS_OPP_OFF + NUM_OPP_OBS
 ACT_DIM = 2
 MAX_STEPS = 10_000
 
@@ -205,6 +210,8 @@ def step_kernel(
     cars: wp.array2d(dtype=wp.float32),
     cars_int: wp.array2d(dtype=wp.int32),
     car_dr: wp.array2d(dtype=wp.float32),
+    cars_prev: wp.array2d(dtype=wp.float32),
+    cars_int_prev: wp.array2d(dtype=wp.int32),
     origin: wp.vec2,
     res: float,
     dt_map: wp.array2d(dtype=wp.float32),
@@ -229,6 +236,14 @@ def step_kernel(
     mass_s = car_dr[i, 1]
     lf_s = car_dr[i, 2]
     lr_s = car_dr[i, 3]
+
+    # Partner snapshot (XOR pairing: 0<->1, 2<->3, ...)
+    partner = i ^ 1
+    opp_x = cars_prev[partner, 0]
+    opp_y = cars_prev[partner, 1]
+    opp_v = cars_prev[partner, 3]
+    opp_psi = cars_prev[partner, 4]
+    opp_wp = cars_int_prev[partner, 1]
 
     mw = dt_map.shape[0]
     mh = dt_map.shape[1]
@@ -274,7 +289,15 @@ def step_kernel(
     px = wp.clamp(wp.int32((x - origin[0]) / res), 0, mw - 1)
     py = wp.clamp(wp.int32(mh_f - (y - origin[1]) / res), 0, mh - 1)
     edt_val = dt_map[px, py] * res
-    term = edt_val < CAR_HALF_DIAG
+    wall_term = edt_val < CAR_HALF_DIAG
+
+    # Car-car collision against partner's snapshot position
+    d_op_x = x - opp_x
+    d_op_y = y - opp_y
+    opp_dist_sq = d_op_x * d_op_x + d_op_y * d_op_y
+    opp_term = opp_dist_sq < (4.0 * CAR_HALF_DIAG * CAR_HALF_DIAG)
+
+    term = wall_term or opp_term
     trunc = steps >= MAX_STEPS
     steps += 1
 
@@ -294,8 +317,17 @@ def step_kernel(
         * (1.0 + wp.max(v_along, 0.0) / PROGRESS_V_COEF)
     )
 
-    term_pen = wp.where(term, -TERM_PENALTY, 0.0)
-    reward[i] = progress + term_pen
+    # Lead vs partner (wrap to signed)
+    lead = new_wp - opp_wp
+    if 2 * lead > n_cl:
+        lead -= n_cl
+    elif 2 * lead < -n_cl:
+        lead += n_cl
+    lead_bonus = LEAD_BONUS * wp.float32(lead) / wp.float32(n_cl)
+
+    term_pen = wp.where(wall_term, -TERM_PENALTY, 0.0)
+    opp_pen = wp.where(opp_term, -OPP_COLLISION_PENALTY, 0.0)
+    reward[i] = progress + lead_bonus + term_pen + opp_pen
 
     if term:
         done[i] = DONE_TERMINATED
@@ -304,10 +336,15 @@ def step_kernel(
     else:
         done[i] = 0
 
-    # Reset
+    # Reset: spawn near partner's snapshot waypoint (keeps pair interacting)
     if term or trunc:
         rng = wp.rand_init(seed_base + i * 73 + steps * 31 + new_wp * 17)
-        rnd = wp.int32(wp.randf(rng) * wp.float32(n_cl)) % n_cl
+        if (i & 1) == 0:
+            seed_wp = (opp_wp - PAIR_OFFSET + n_cl) % n_cl
+        else:
+            seed_wp = (opp_wp + PAIR_OFFSET) % n_cl
+        perturb = wp.int32(wp.randf(rng) * 4.0) - 2
+        rnd = (seed_wp + perturb + n_cl) % n_cl
         rpt = centerline[rnd]
         x = rpt[0]
         y = rpt[1]
@@ -372,6 +409,20 @@ def step_kernel(
         dy = w[1] - y
         obs[i, OBS_LOOK_OFF + k * 2] = dx * ch + dy * sh
         obs[i, OBS_LOOK_OFF + k * 2 + 1] = -dx * sh + dy * ch
+
+    # Opponent observation in ego frame
+    odx = opp_x - x
+    ody = opp_y - y
+    opp_rel_x = odx * ch + ody * sh
+    opp_rel_y = -odx * sh + ody * ch
+    opp_dpsi = wp.atan2(wp.sin(opp_psi - psi), wp.cos(opp_psi - psi))
+    opp_dv = opp_v - v
+    opp_ahead = wp.float32(-lead) / wp.float32(n_cl)
+    obs[i, OBS_OPP_OFF] = opp_rel_x
+    obs[i, OBS_OPP_OFF + 1] = opp_rel_y
+    obs[i, OBS_OPP_OFF + 2] = opp_dpsi
+    obs[i, OBS_OPP_OFF + 3] = opp_dv
+    obs[i, OBS_OPP_OFF + 4] = opp_ahead
 
     obs[i, 0] = delta
     obs[i, 1] = v
@@ -476,6 +527,8 @@ class RacingEnv:
     def __init__(
         self, map_path: Path, num_envs: int, seed: int = 0, device: str | None = None
     ):
+        if num_envs % 2 != 0:
+            raise ValueError(f"num_envs must be even for paired self-play, got {num_envs}")
         wp.init()
         self.num_envs = num_envs
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -494,7 +547,11 @@ class RacingEnv:
         self.n_cl = len(self.map.centerline)
 
         rng = np.random.default_rng(seed)
-        idxs = rng.integers(0, self.n_cl, size=num_envs)
+        n_pairs = num_envs // 2
+        pair_seed = rng.integers(0, self.n_cl, size=n_pairs)
+        idxs = np.empty(num_envs, dtype=np.int64)
+        idxs[0::2] = pair_seed
+        idxs[1::2] = (pair_seed + PAIR_OFFSET) % self.n_cl
         cars = np.zeros((num_envs, 7), dtype=np.float32)
         cars[:, 0] = self.map.centerline[idxs, 0]
         cars[:, 1] = self.map.centerline[idxs, 1]
@@ -508,6 +565,8 @@ class RacingEnv:
         self.cars = wp.array(cars, dtype=float, device=d)
         self.cars_int = wp.array(cars_int, dtype=int, device=d)
         self.car_dr = wp.array(dr_init, dtype=float, device=d)
+        self.cars_prev = wp.zeros((num_envs, 7), dtype=float, device=d)
+        self.cars_int_prev = wp.zeros((num_envs, 2), dtype=int, device=d)
         self.obs = wp.zeros((num_envs, OBS_DIM), dtype=float, device=d)
         self.rew = wp.zeros(num_envs, dtype=float, device=d)
         self.done = wp.zeros(num_envs, dtype=int, device=d)
@@ -517,6 +576,8 @@ class RacingEnv:
         self.done_buf = wp.to_torch(self.done)
         self.cars_buf = wp.to_torch(self.cars)
         self.cars_int_buf = wp.to_torch(self.cars_int)
+        self.cars_prev_buf = wp.to_torch(self.cars_prev)
+        self.cars_int_prev_buf = wp.to_torch(self.cars_int_prev)
         self._step_counter = self.cars_int_buf[:, 0]
 
         angles = np.linspace(-LIDAR_FOV / 2, LIDAR_FOV / 2, NUM_LIDAR, dtype=np.float32)
@@ -536,6 +597,9 @@ class RacingEnv:
 
     def _launch(self, act):
         seed = (self.seed_base * 2654435761 + self._call * 83492791) & 0x7FFFFFFF
+        # Snapshot pre-step state so each thread sees a consistent partner view
+        self.cars_prev_buf.copy_(self.cars_buf)
+        self.cars_int_prev_buf.copy_(self.cars_int_buf)
         wp.launch(
             step_kernel,
             dim=self.num_envs,
@@ -547,6 +611,8 @@ class RacingEnv:
                 self.cars,
                 self.cars_int,
                 self.car_dr,
+                self.cars_prev,
+                self.cars_int_prev,
                 wp.vec2(self.map.ox, self.map.oy),
                 self.map.res,
                 self.dt_buf,
@@ -734,7 +800,10 @@ def record_rollout(env, agent, num_steps, out_path, obs_rms=None):
         def w2p(x, y):
             return int((x - m.ox) / m.res), int(m.h - 1 - (y - m.oy) / m.res)
 
-        trail = deque(maxlen=300)
+        # Render the first pair (env 0 + env 1) so we can see competition
+        trails = [deque(maxlen=300), deque(maxlen=300)]
+        car_colors = [(255, 50, 50), (50, 100, 255)]    # red, blue
+        trail_colors = [(0, 200, 0), (200, 0, 200)]      # green, magenta
         raw, _ = env.reset()
         obs = obs_rms.normalize(raw) if obs_rms else raw
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -746,29 +815,30 @@ def record_rollout(env, agent, num_steps, out_path, obs_rms=None):
                     a = agent.deterministic(obs)
                     raw, _, term, trunc, _ = env.step(a)
                     obs = obs_rms.normalize(raw) if obs_rms else raw
-                    row = env.cars_buf[0].tolist()
-                    x, y, psi = row[0], row[1], row[4]
-                    if bool(term[0].item()) or bool(trunc[0].item()):
-                        trail.clear()
-                    trail.append((x, y))
                     frame = cvtColor(m.raw, COLOR_GRAY2RGB)
-                    if len(trail) > 1:
-                        polylines(
-                            frame,
-                            [np.array([w2p(*p) for p in trail], dtype=np.int32)],
-                            False,
-                            (0, 200, 0),
-                            2,
+                    for k in (0, 1):
+                        row = env.cars_buf[k].tolist()
+                        x, y, psi = row[0], row[1], row[4]
+                        if bool(term[k].item()) or bool(trunc[k].item()):
+                            trails[k].clear()
+                        trails[k].append((x, y))
+                        if len(trails[k]) > 1:
+                            polylines(
+                                frame,
+                                [np.array([w2p(*p) for p in trails[k]], dtype=np.int32)],
+                                False,
+                                trail_colors[k],
+                                2,
+                            )
+                        R = np.array(
+                            [[np.cos(psi), -np.sin(psi)], [np.sin(psi), np.cos(psi)]]
                         )
-                    R = np.array(
-                        [[np.cos(psi), -np.sin(psi)], [np.sin(psi), np.cos(psi)]]
-                    )
-                    world = corners @ R.T + (x, y)
-                    fillPoly(
-                        frame,
-                        [np.array([w2p(*p) for p in world], dtype=np.int32)],
-                        (255, 50, 50),
-                    )
+                        world = corners @ R.T + (x, y)
+                        fillPoly(
+                            frame,
+                            [np.array([w2p(*p) for p in world], dtype=np.int32)],
+                            car_colors[k],
+                        )
                     w.append_data(frame)
     finally:
         env.restore_state(snap)
@@ -958,6 +1028,17 @@ def train(
                 f"{' KL-STOP' if kl_stop else ''}"
             )
         if record_every > 0 and (it + 1) % record_every == 0:
+            ckpt_path = log_dir / f"checkpoint_iter{it + 1:06d}.pt"
+            torch.save(
+                {
+                    "agent": agent.state_dict(),
+                    "obs_mean": obs_rms.mean.cpu(),
+                    "obs_var": obs_rms.var.cpu(),
+                    "obs_count": obs_rms.count,
+                    "iteration": it + 1,
+                },
+                ckpt_path,
+            )
             out = log_dir / f"rollout_iter{it + 1:06d}.mp4"
             try:
                 record_rollout(env, agent, record_steps, out, obs_rms=obs_rms)
@@ -971,7 +1052,7 @@ def train(
 
 def main(
     map_yaml: Path,
-    num_envs: int = 4096,
+    num_envs: int = 2048,
     iterations: int = 2000,
     seed: int = 0,
     log_dir: Path = Path("./logs"),
